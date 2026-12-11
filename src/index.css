@@ -2,8 +2,9 @@
 @import "tailwindcss";
 
 * { font-family: 'Inter', sans-serif; box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-body { margin: 0; background: #080808; }
+html { scroll-behavior: smooth; background: #000000; }
+body { margin: 0; background: #000000; }
+#root { background: #000000; }
 .font-playfair { font-family: 'Playfair Display', serif; }
 
 @keyframes heroReveal {

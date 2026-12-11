@@ -84,22 +84,37 @@ function makeResult(id: AlgorithmId, title: string, plans: Plan[], explored: num
   return { id, title, plans: plans.filter(p => p.acres > 0), profit: t.profit, cost: t.cost, water: t.water, explored, elapsed: performance.now() - started, exact, status, explanation, complexity, space };
 }
 
+function plansFromCounts(crops: Crop[], counts: number[]): Plan[] {
+  return counts.map((acres, i) => ({ crop: crops[i], acres })).filter(plan => plan.acres > 0);
+}
+
 function bruteForce(crops: Crop[], input: Inputs): Result {
   const started = performance.now();
   let explored = 0;
 
+  // Crop prices are exact hundredths of a lakh, and water needs are exact tenths.
+  // Limits are floored, not rounded, so the search cannot spend more than the farmer entered.
+  const BUDGET_SCALE = 100;
+  const WATER_SCALE = 10;
+  const PROFIT_SCALE = 100;
+  const budgetLimit = Math.floor(input.budget * BUDGET_SCALE + 1e-4);
+  const waterLimit = Math.floor(input.water * WATER_SCALE + 1e-4);
+  const scaled = crops.map(crop => ({
+    cost: Math.round(crop.cost * BUDGET_SCALE),
+    water: Math.round(crop.water * WATER_SCALE),
+    profit: Math.round(crop.profit * PROFIT_SCALE),
+  }));
+
   type SelectionUnit = { cropIndex: number; cost: number; water: number; profit: number };
 
   const units: SelectionUnit[] = [];
-  const maxAcresPerCrop: number[] = [];
   for (let i = 0; i < crops.length; i++) {
-    const crop = crops[i];
+    const crop = scaled[i];
     const maxAcres = Math.max(0, Math.min(
       input.land,
-      Math.floor((input.budget + 1e-9) / crop.cost),
-      Math.floor((input.water + 1e-9) / crop.water)
+      Math.floor(budgetLimit / crop.cost),
+      Math.floor(waterLimit / crop.water)
     ));
-    maxAcresPerCrop[i] = maxAcres;
     for (let a = 0; a < maxAcres; a++) {
       units.push({ cropIndex: i, cost: crop.cost, water: crop.water, profit: crop.profit });
     }
@@ -109,22 +124,17 @@ function bruteForce(crops: Crop[], input: Inputs): Result {
   const BINARY_LIMIT = Math.pow(2, 20);
   const RECURSIVE_STATE_LIMIT = 500000;
 
-  let estimatedRecursiveStates = 1;
-  for (const maxAcres of maxAcresPerCrop) {
-    estimatedRecursiveStates *= (maxAcres + 1);
-    if (estimatedRecursiveStates > RECURSIVE_STATE_LIMIT) break;
-  }
+  const noAllocation = (why: string[]): Result => makeResult('brute', 'Brute Force', [], explored, started, true, 'completed',
+    ['No feasible crop allocation found.', ...why],
+    explored === 0 ? 'O(1)' : 'O(Π(maxAcres_i + 1))', 'O(C)');
 
   if (crops.length === 0 || units.length === 0) {
-    const elapsed = performance.now() - started;
-    return makeResult('brute', 'Brute Force', [], 0, started, true, 'completed',
-      ['No eligible crops or no feasible acre-units.'],
-      'O(1)', 'O(1)');
+    return noAllocation(['No eligible crop can take even one whole acre within the land, budget and water limits.']);
   }
 
   if (totalCombinations <= BINARY_LIMIT) {
     let bestProfit = 0;
-    let bestAllocation: number[] = [];
+    let bestAllocation = Array(crops.length).fill(0);
 
     for (let mask = 0; mask < totalCombinations; mask++) {
       explored++;
@@ -135,7 +145,7 @@ function bruteForce(crops: Crop[], input: Inputs): Result {
       const tempAllocation = Array(crops.length).fill(0);
 
       for (let i = 0; i < units.length; i++) {
-        if ((mask >> i) & 1) {
+        if ((mask & (1 << i)) !== 0) {
           const unit = units[i];
           tempLand += 1;
           tempCost += unit.cost;
@@ -145,15 +155,16 @@ function bruteForce(crops: Crop[], input: Inputs): Result {
         }
       }
 
-      if (tempLand <= input.land && tempCost <= input.budget + 1e-9 && tempWater <= input.water + 1e-9) {
-        if (tempProfit > bestProfit) {
-          bestProfit = tempProfit;
-          bestAllocation = tempAllocation;
-        }
+      if (tempLand <= input.land && tempCost <= budgetLimit && tempWater <= waterLimit && tempProfit > bestProfit) {
+        bestProfit = tempProfit;
+        bestAllocation = tempAllocation.slice();
       }
     }
 
-    const plans = bestAllocation.map((acres, i) => ({ crop: crops[i], acres })).filter(p => p.acres > 0);
+    const plans = plansFromCounts(crops, bestAllocation);
+    if (plans.length === 0) {
+      return noAllocation(['Every binary acre-combination violated at least one resource limit.']);
+    }
 
     return makeResult('brute', 'Brute Force', plans, explored, started, true, 'completed',
       [
@@ -166,37 +177,32 @@ function bruteForce(crops: Crop[], input: Inputs): Result {
       `O(2^{${units.length}}) = O(2^{ΣmaxAcres})`, `O(${crops.length})`);
   }
 
-  if (estimatedRecursiveStates > RECURSIVE_STATE_LIMIT) {
-    const elapsed = performance.now() - started;
-    return makeResult('brute', 'Brute Force', [], 0, started, false, 'rejected',
-      [
-        `Search space too large for exhaustive Brute Force.`,
-        `Binary combinations: ${totalCombinations === Infinity ? 'infinite' : totalCombinations.toLocaleString()} (${units.length} units).`,
-        `Estimated recursive allocation vectors: more than ${RECURSIVE_STATE_LIMIT.toLocaleString()} (exceeds limit).`,
-        `Brute Force cannot guarantee an exact result within practical time limits.`,
-        `Reduce land, budget, or water limits, or use Dynamic Programming or Branch and Bound for an exact solution.`
-      ],
-      `O(2^{ΣmaxAcres}) binary / O(Π(maxAcres_i + 1)) recursive`, `O(${crops.length})`);
-  }
-
-  let best: Plan[] = [];
   let bestProfit = 0;
+  let bestAllocation = Array(crops.length).fill(0);
   const allocation = Array(crops.length).fill(0);
+  let calls = 0;
+  let aborted = false;
 
   const visit = (index: number, land: number, budget: number, water: number, profit: number) => {
+    if (aborted) return;
+    calls++;
+    if (calls > RECURSIVE_STATE_LIMIT) {
+      aborted = true;
+      return;
+    }
     if (index === crops.length) {
       explored++;
       if (profit > bestProfit) {
         bestProfit = profit;
-        best = allocation.map((acres, i) => ({ crop: crops[i], acres }));
+        bestAllocation = allocation.slice();
       }
       return;
     }
-    const crop = crops[index];
+    const crop = scaled[index];
     const max = Math.max(0, Math.min(
       input.land - land,
-      Math.floor((input.budget - budget + 1e-9) / crop.cost),
-      Math.floor((input.water - water + 1e-9) / crop.water)
+      Math.floor((budgetLimit - budget) / crop.cost),
+      Math.floor((waterLimit - water) / crop.water)
     ));
     for (let qty = 0; qty <= max; qty++) {
       allocation[index] = qty;
@@ -207,7 +213,24 @@ function bruteForce(crops: Crop[], input: Inputs): Result {
 
   visit(0, 0, 0, 0, 0);
 
-  return makeResult('brute', 'Brute Force', best, explored, started, true, 'completed',
+  if (aborted) {
+    return makeResult('brute', 'Brute Force', [], explored, started, false, 'rejected',
+      [
+        'Search space too large for exhaustive Brute Force.',
+        `Binary combinations: ${totalCombinations === Infinity ? 'infinite' : totalCombinations.toLocaleString()} (${units.length} units).`,
+        `Recursive enumeration stopped after ${RECURSIVE_STATE_LIMIT.toLocaleString()} states.`,
+        'Brute Force cannot guarantee an exact result within practical time limits.',
+        'Reduce land, budget, or water limits, or use Dynamic Programming or Branch and Bound for an exact solution.'
+      ],
+      `O(2^{ΣmaxAcres}) binary / O(Π(maxAcres_i + 1)) recursive`, `O(${crops.length})`);
+  }
+
+  const plans = plansFromCounts(crops, bestAllocation);
+  if (plans.length === 0) {
+    return noAllocation(['Every whole-acre allocation violated at least one resource limit.']);
+  }
+
+  return makeResult('brute', 'Brute Force', plans, explored, started, true, 'completed',
     [
       'Generate every feasible whole-acre allocation across the eligible crops.',
       'Check land, budget and water limits for each combination.',
@@ -220,7 +243,10 @@ function bruteForce(crops: Crop[], input: Inputs): Result {
 
 function backtracking(crops: Crop[], input: Inputs): Result {
   const started = performance.now();
+  const BACKTRACKING_CALL_LIMIT = 500000;
   let explored = 0;
+  let calls = 0;
+  let aborted = false;
   let bestProfit = 0;
   const allocation = Array(crops.length).fill(0);
   let bestAllocation = Array(crops.length).fill(0);
@@ -233,6 +259,12 @@ function backtracking(crops: Crop[], input: Inputs): Result {
     remainingWater: number,
     profit: number
   ) => {
+    if (aborted) return;
+    calls++;
+    if (calls > BACKTRACKING_CALL_LIMIT) {
+      aborted = true;
+      return;
+    }
     explored++;
 
     if (index === crops.length) {
@@ -266,6 +298,25 @@ function backtracking(crops: Crop[], input: Inputs): Result {
   };
 
   visit(0, input.land, input.budget, input.water, 0);
+
+  if (aborted) {
+    const elapsed = performance.now() - started;
+    return makeResult(
+      'backtracking',
+      'Backtracking',
+      [],
+      explored,
+      started,
+      false,
+      'rejected',
+      [
+        'Search space too large for exhaustive Backtracking.',
+        `Recursive enumeration stopped after ${BACKTRACKING_CALL_LIMIT.toLocaleString()} calls.`,
+        'Reduce land, budget, or water limits, or use Dynamic Programming or Branch and Bound for an exact solution.'
+      ],
+      `O(Π(uᵢ + 1)) worst case`, `O(C) recursion depth`
+    );
+  }
 
   const plans = bestAllocation
     .map((acres, i) => ({ crop: crops[i], acres }))
@@ -387,7 +438,9 @@ function branchAndBound(crops: Crop[], input: Inputs): Result {
     const node = stack.pop()!;
     explored++;
 
-    if (node.upperBound <= bestProfit + EPSILON) continue;
+    if (node.upperBound <= bestProfit + EPSILON) {
+      continue;
+    }
 
     if (node.index === crops.length) {
       if (node.profit > bestProfit + EPSILON) {
@@ -417,7 +470,8 @@ function branchAndBound(crops: Crop[], input: Inputs): Result {
       const upperBound = calculateUpperBound(childWithoutBound);
       if (upperBound > bestProfit + EPSILON) {
         stack.push({ ...childWithoutBound, upperBound });
-      }
+      } else {
+        }
     }
   }
 
@@ -426,7 +480,7 @@ function branchAndBound(crops: Crop[], input: Inputs): Result {
     .filter(plan => plan.acres > 0);
 
   const complete = !hitNodeLimit;
-  return makeResult(
+  const result = makeResult(
     'branchbound',
     'Branch and Bound',
     plans,
@@ -447,6 +501,7 @@ function branchAndBound(crops: Crop[], input: Inputs): Result {
     'Worst case: O(Π(uᵢ + 1)); pruning often reduces explored nodes',
     'O(N × C) for the search stack and stored allocation paths'
   );
+  return result;
 }
 
 function dynamicProgramming(crops: Crop[], input: Inputs): Result {
@@ -470,8 +525,8 @@ function dynamicProgramming(crops: Crop[], input: Inputs): Result {
     profitInt: Math.round(c.profit * PROFIT_SCALE),
   }));
 
-  const budgetLimit = Math.round(input.budget * BUDGET_SCALE);
-  const waterLimit = Math.round(input.water * WATER_SCALE);
+  const budgetLimit = Math.floor(input.budget * BUDGET_SCALE + 1e-4);
+  const waterLimit = Math.floor(input.water * WATER_SCALE + 1e-4);
   const landLimit = input.land;
 
   type State = { land: number; budget: number; water: number; profit: number; counts: number[] };
@@ -529,12 +584,13 @@ function dynamicProgramming(crops: Crop[], input: Inputs): Result {
 
   const plans = (best?.counts ?? []).map((acres, i) => ({ crop: crops[i], acres })).filter(p => p.acres > 0);
 
-  return makeResult('dp', 'Dynamic Programming', plans, explored, started, true, 'completed',
+  const result = makeResult('dp', 'Dynamic Programming', plans, explored, started, true, 'completed',
     ['Build solutions crop by crop, keeping the best profit for each distinct resource-use state.',
      'Resources are tracked in integer units: acres, budget×100, water×10 — no floating-point accumulation.',
      'Reuse the stored best state instead of recomputing the same resource combination.',
      'Choose the feasible final state with the highest profit.'],
     `O(C × S × L) capped at ${MAX_DP_STATES} states`, `O(S × C) capped at ${MAX_DP_STATES} states`);
+  return result;
 }
 
 function runAlgorithms(input: Inputs): Result[] {
@@ -545,6 +601,60 @@ function runAlgorithms(input: Inputs): Result[] {
     dynamicProgramming(eligible, input),
     branchAndBound(eligible, input),
   ];
+}
+
+function chooseRecommendation(results: Result[]) {
+  const exactResults = results.filter(result => result.exact && result.status === 'completed');
+  const feasibleExact = exactResults.filter(result => result.plans.length > 0);
+
+  const bestExact = feasibleExact.reduce<Result | null>(
+    (best, current) => !best || current.profit > best.profit ? current : best,
+    null
+  );
+  const fastestExact = feasibleExact.reduce<Result | null>(
+    (best, current) => !best || current.elapsed < best.elapsed ? current : best,
+    null
+  );
+
+  if (!bestExact) {
+    return {
+      id: null as AlgorithmId | null,
+      title: 'No feasible crop allocation found',
+      reason: exactResults.length
+        ? 'Every completed exact search proved that no eligible crop fits these land, budget and water limits together.'
+        : 'No algorithm completed an exact search for these inputs. Review the algorithm results and resource limits.',
+      result: null as Result | null,
+      aligned: false,
+    };
+  }
+
+  if (feasibleExact.length > 1 && fastestExact) {
+    const allAgree = feasibleExact.every(result => Math.abs(result.profit - bestExact.profit) < 1e-9);
+    if (allAgree) {
+      return {
+        id: fastestExact.id,
+        title: fastestExact.title,
+        reason: `All completed exact methods found the same optimal profit. ${fastestExact.title} was the fastest for this run (${fastestExact.elapsed.toFixed(3)} ms). Execution time can vary between runs.`,
+        result: fastestExact,
+        aligned: true,
+      };
+    }
+    return {
+      id: bestExact.id,
+      title: bestExact.title,
+      reason: `The completed exact methods produced different profits. ${bestExact.title} found the highest verified profit.`,
+      result: bestExact,
+      aligned: false,
+    };
+  }
+
+  return {
+    id: bestExact.id,
+    title: bestExact.title,
+    reason: `${bestExact.title} completed an exact search and found the best verified feasible allocation for these inputs.`,
+    result: bestExact,
+    aligned: true,
+  };
 }
 
 const ALGORITHM_INFO: { id: AlgorithmId; number: string; description: string; icon: string }[] = [
@@ -684,47 +794,16 @@ const calculate = (e: React.FormEvent) => {
   if (!syncedInputs) return;
 
   const output = runAlgorithms(syncedInputs);
-
-  // Get completed exact results
-  const exactResults = output.filter(
-    r => r.exact && r.status === 'completed'
-  );
-
-  // Find highest-profit result
-  const bestExact = exactResults.reduce<Result | null>(
-    (best, current) =>
-      !best || current.profit > best.profit ? current : best,
-    null
-  );
-
-  // Find fastest exact result
-  const fastestExact = exactResults.reduce<Result | null>(
-    (best, current) =>
-      !best || current.elapsed < best.elapsed ? current : best,
-    null
-  );
-
-  // Determine the recommended algorithm ID
-  let recommendedId: AlgorithmId | null = bestExact?.id ?? null;
-
-  if (exactResults.length > 1 && bestExact && fastestExact) {
-    const allAgree = exactResults.every(
-      r => Math.abs(r.profit - bestExact.profit) < 1e-9
-    );
-
-    if (allAgree) {
-      recommendedId = fastestExact.id;
-    }
-  }
+  const choice = chooseRecommendation(output);
 
   setResults(output);
 
-  if (recommendedId) {
-    setSelected(recommendedId);
+  if (choice.id) {
+    setSelected(choice.id);
   }
 
   window.setTimeout(() =>
-    document.getElementById('algorithm-results')?.scrollIntoView({
+    document.getElementById('recommendation')?.scrollIntoView({
       behavior: 'smooth',
       block: 'start'
     }), 80
@@ -732,59 +811,11 @@ const calculate = (e: React.FormEvent) => {
 };
 
 const selectedResult = results?.find(r => r.id === selected);
-
-const exactResults = results?.filter(
-  r => r.exact && r.status === 'completed'
-) ?? [];
-
-const bestExact = exactResults.reduce<Result | null>(
-  (best, current) =>
-    !best || current.profit > best.profit ? current : best,
-  null
-);
-
-const fastestExact = exactResults.reduce<Result | null>(
-  (best, current) =>
-    !best || current.elapsed < best.elapsed ? current : best,
-  null
-);
-
-let recommendation = bestExact?.title ?? 'No exact result available';
-
-let recommendationReason = bestExact
-  ? `${bestExact.title} produced the highest verified profit among the completed exact methods.`
-  : 'No algorithm completed an exact search for these inputs. Review the algorithm results and resource limits.';
-
-if (exactResults.length > 1 && fastestExact && bestExact) {
-  const allAgree = exactResults.every(
-    result => Math.abs(result.profit - bestExact.profit) < 1e-9
-  );
-
-  if (allAgree) {
-    recommendation = fastestExact.title;
-
-    recommendationReason =
-      `All completed exact methods found the same optimal profit. ` +
-      `${fastestExact.title} was the fastest for this run ` +
-      `(${fastestExact.elapsed.toFixed(3)} ms). ` +
-      `Execution time can vary between runs.`;
-  } else {
-    recommendation = bestExact.title;
-
-    recommendationReason =
-      `The completed exact methods produced different profits. ` +
-      `${bestExact.title} found the highest verified profit.`;
-  }
-} else if (exactResults.length === 1 && bestExact) {
-  recommendation = bestExact.title;
-
-  recommendationReason =
-    `${bestExact.title} completed an exact search and found the best verified feasible allocation for these inputs.`;
-}
+const recommendationChoice = results ? chooseRecommendation(results) : null;
 
 
   return (
-    <main className="min-h-screen bg-[#080808] text-white tracking-[-0.02em]" style={{ fontFamily: "'Inter', sans-serif" }}>
+    <main className="min-h-screen bg-black text-white tracking-[-0.02em]" style={{ fontFamily: "'Inter', sans-serif" }}>
       <section id="top" className="relative w-full overflow-hidden h-screen bg-black" style={{ height: '100dvh' }}>
         <div className="absolute inset-0 bg-center bg-cover bg-no-repeat z-10 hero-zoom" style={{ backgroundImage: `url("${BG_IMAGE_1}")` }} />
         <RevealLayer image={BG_IMAGE_2} cursorX={cursorPos.x} cursorY={cursorPos.y} />
@@ -801,7 +832,7 @@ if (exactResults.length > 1 && fastestExact && bestExact) {
         </div>
       </section>
 
-      <section id="farm-inputs" className="relative px-5 py-20 sm:py-28 bg-[#0b0b0b]">
+      <section id="farm-inputs" className="relative px-5 py-20 sm:py-28 bg-black">
         <div className="max-w-5xl mx-auto">
           <div className="text-center max-w-2xl mx-auto mb-10 sm:mb-14">
             <p className="text-[#D35A25] uppercase tracking-[0.24em] text-xs font-semibold mb-4">01 / Farm details</p>
@@ -845,10 +876,48 @@ if (exactResults.length > 1 && fastestExact && bestExact) {
         </div>
       </section>
 
-      <section id="algorithm-results" className="px-5 py-20 sm:py-28 bg-[#101010] scroll-mt-4">
+      {results && <section id="recommendation" className="px-5 py-20 sm:py-28 bg-black scroll-mt-4">
+        <div className="max-w-5xl mx-auto">
+          <div className="text-center mb-10"><p className="text-[#D35A25] uppercase tracking-[0.24em] text-xs font-semibold mb-4">02 / Final recommendation</p><h2 className="font-playfair italic text-4xl sm:text-6xl font-normal">The smartest way forward.</h2></div>
+          <div className="rounded-[2rem] border border-[#D35A25]/40 bg-gradient-to-br from-[#D35A25]/10 via-[#17120f] to-[#141414] p-6 sm:p-10">
+            {recommendationChoice?.result ? <>
+              <div className="flex flex-col md:flex-row md:items-start justify-between gap-6">
+                <div className="max-w-2xl">
+                  <div className="inline-flex items-center gap-2 text-[#D35A25] text-xs uppercase tracking-[0.18em] font-semibold mb-4"><CheckCircle2 className="w-4 h-4" /> Recommended approach</div>
+                  <h3 className="font-playfair italic text-3xl sm:text-5xl mb-4">{recommendationChoice.title}</h3>
+                  <p className="text-sm sm:text-base text-white/65 leading-relaxed">{recommendationChoice.reason}</p>
+                  <div className="mt-6 space-y-2">
+                    {recommendationChoice.result.plans.map(plan => (
+                      <div key={plan.crop.name} className="flex items-center justify-between gap-4 bg-black/30 border border-white/10 rounded-xl px-4 py-3">
+                        <div>
+                          <p className="font-medium">{plan.crop.name}</p>
+                          <p className="text-xs text-white/40 mt-1">{money(plan.crop.cost * plan.acres)} total cost · {num(plan.crop.water * plan.acres)} lakh L water</p>
+                        </div>
+                        <span className="text-[#D35A25] font-semibold whitespace-nowrap">{plan.acres} {plan.acres === 1 ? 'acre' : 'acres'}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="rounded-2xl bg-black/30 border border-white/10 p-5 min-w-[190px]"><p className="text-xs text-white/45 mb-2">Maximum expected profit</p><p className="text-2xl sm:text-3xl font-semibold">{money(recommendationChoice.result.profit)}</p><p className="text-xs text-white/45 mt-2">{recommendationChoice.aligned ? 'Same optimal target across exact methods' : 'Highest verified profit among exact methods'}</p></div>
+              </div>
+              <div className="mt-8 pt-6 border-t border-white/10 grid sm:grid-cols-3 gap-5 text-sm">
+                <div><p className="text-white/40 text-xs mb-1">Why it fits</p><p className="text-white/80">Finds the optimal feasible combination under multiple resource constraints.</p></div>
+                <div><p className="text-white/40 text-xs mb-1">Compared with heuristic search</p><p className="text-white/80">Exact methods evaluate the global resource trade-offs instead of relying only on a local crop ranking.</p></div>
+                <div><p className="text-white/40 text-xs mb-1">Compared with exhaustive search</p><p className="text-white/80">Uses different search strategies to evaluate feasible whole-acre allocations.</p></div>
+              </div>
+            </> : <>
+              <h3 className="font-playfair italic text-3xl sm:text-4xl mb-4">{recommendationChoice?.title}</h3>
+              <p className="text-sm sm:text-base text-white/65 leading-relaxed max-w-2xl">{recommendationChoice?.reason}</p>
+            </>}
+          </div>
+          <p className="text-center text-[11px] text-white/30 mt-8 leading-relaxed">AGROVA — CROP SELECTION OPTIMIZER<br />Illustrative academic prototype. Actual crop suitability, costs, water needs and returns vary by location, soil, variety and market conditions.</p>
+        </div>
+      </section>}
+
+      <section id="algorithm-results" className="px-5 py-20 sm:py-28 bg-black">
         <div className="max-w-6xl mx-auto">
           <div className="text-center max-w-2xl mx-auto mb-10 sm:mb-14">
-            <p className="text-[#D35A25] uppercase tracking-[0.24em] text-xs font-semibold mb-4">02 / Compare approaches</p>
+            <p className="text-[#D35A25] uppercase tracking-[0.24em] text-xs font-semibold mb-4">03 / Compare approaches</p>
             <h2 className="font-playfair italic text-4xl sm:text-6xl font-normal mb-4">Four ways to find the best fit.</h2>
             <p className="text-white/60 text-sm sm:text-base leading-relaxed">Each algorithm solves the same crop-selection problem using a different strategy. Select a card to inspect its result and reasoning.</p>
           </div>
@@ -865,14 +934,15 @@ if (exactResults.length > 1 && fastestExact && bestExact) {
                 const result = results.find(r => r.id === info.id)!;
                 const active = selected === info.id;
                 const isRejected = result.status === 'rejected';
+                const noAllocation = !isRejected && result.plans.length === 0;
                 return <button key={info.id} onClick={() => setSelected(info.id)} className={`text-left rounded-2xl sm:rounded-3xl border p-4 sm:p-6 transition-all duration-200 ${active ? 'border-[#D35A25] bg-[#D35A25]/10 shadow-lg shadow-[#D35A25]/10' : 'border-white/10 bg-[#181818] hover:border-white/30 hover:bg-[#202020]'}`}>
                   <div className="flex items-start justify-between mb-5"><span className="text-[#D35A25] font-playfair italic text-2xl sm:text-3xl">{info.number}</span><span className={`w-8 h-8 rounded-full flex items-center justify-center text-sm ${active ? 'bg-[#D35A25] text-white' : 'bg-white/10 text-white/60'}`}>{active ? <CheckCircle2 className="w-4 h-4" /> : info.icon}</span></div>
                   <h3 className="font-semibold text-base sm:text-xl mb-2">{result.title}</h3>
                   <p className="text-xs sm:text-sm text-white/50 leading-relaxed min-h-[42px]">{info.description}</p>
                   <div className="mt-5 pt-4 border-t border-white/10 flex items-end justify-between gap-2">
                     <div>
-                      <p className="text-[10px] sm:text-xs text-white/40 mb-1">{isRejected ? 'Status' : 'Expected profit'}</p>
-                      {isRejected ? <p className="text-lg sm:text-2xl font-semibold text-amber-300">Search limit exceeded</p> : <p className="text-lg sm:text-2xl font-semibold text-white">{money(result.profit)}</p>}
+                      <p className="text-[10px] sm:text-xs text-white/40 mb-1">{isRejected || noAllocation ? 'Status' : 'Expected profit'}</p>
+                      {isRejected ? <p className="text-lg sm:text-2xl font-semibold text-amber-300">Search limit exceeded</p> : noAllocation ? <p className="text-base sm:text-xl font-semibold leading-snug">No feasible crop allocation found</p> : <p className="text-lg sm:text-2xl font-semibold text-white">{money(result.profit)}</p>}
                     </div>
                     <span className="text-[10px] sm:text-xs text-[#D35A25]">{active ? 'Selected' : 'View output →'}</span>
                   </div>
@@ -885,9 +955,11 @@ if (exactResults.length > 1 && fastestExact && bestExact) {
                 <div><p className="text-[#D35A25] text-xs uppercase tracking-[0.2em] font-semibold mb-2">Selected algorithm / {ALGORITHM_INFO.find(a => a.id === selected)?.number}</p><h3 className="font-playfair italic text-3xl sm:text-4xl">{selectedResult.title}</h3></div>
                 <span className={`inline-flex items-center gap-2 rounded-full px-3 py-2 text-xs w-fit ${
                   selectedResult.status === 'rejected' ? 'bg-amber-500/10 text-amber-300' :
+                  selectedResult.plans.length === 0 ? 'bg-white/10 text-white/70' :
                   selectedResult.exact ? 'bg-emerald-500/10 text-emerald-300' : 'bg-amber-500/10 text-amber-300'
                 }`}><span className="w-1.5 h-1.5 rounded-full bg-current" />{
                   selectedResult.status === 'rejected' ? 'Search limit exceeded' :
+                  selectedResult.plans.length === 0 ? 'No feasible crop allocation found' :
                   selectedResult.exact ? 'Exact optimization' : 'Heuristic result'
                 }</span>
               </div>
@@ -899,15 +971,15 @@ if (exactResults.length > 1 && fastestExact && bestExact) {
                 </div>
               ) : (
                 <>
-                  <div className="grid sm:grid-cols-3 gap-px bg-white/10">
+                  {selectedResult.plans.length > 0 && <div className="grid sm:grid-cols-3 gap-px bg-white/10">
                     <div className="bg-[#181818] p-5 sm:p-6"><p className="text-xs text-white/45 mb-2">Expected profit</p><p className="text-2xl sm:text-3xl font-semibold">{money(selectedResult.profit)}</p></div>
                     <div className="bg-[#181818] p-5 sm:p-6"><p className="text-xs text-white/45 mb-2">Budget used</p><p className="text-2xl sm:text-3xl font-semibold">{money(selectedResult.cost)}</p></div>
                     <div className="bg-[#181818] p-5 sm:p-6"><p className="text-xs text-white/45 mb-2">Water used</p><p className="text-2xl sm:text-3xl font-semibold">{num(selectedResult.water)} <span className="text-sm font-normal text-white/50">lakh L</span></p></div>
-                  </div>
+                  </div>}
                   <div className="grid lg:grid-cols-2 gap-0">
                     <div className="p-5 sm:p-8 border-b lg:border-b-0 lg:border-r border-white/10">
                       <h4 className="font-semibold text-lg mb-4">Crop allocation</h4>
-                      {selectedResult.plans.length ? <div className="space-y-3">{selectedResult.plans.map(p => <div key={p.crop.name} className="flex items-center justify-between gap-4 bg-white/[0.04] rounded-xl px-4 py-3"><div><p className="font-medium">{p.crop.name}</p><p className="text-xs text-white/40 mt-1">{money(p.crop.cost)} cost / acre · {num(p.crop.water)} lakh L / acre</p></div><span className="text-[#D35A25] font-semibold whitespace-nowrap">{p.acres} {p.acres === 1 ? 'acre' : 'acres'}</span></div>)}</div> : <p className="text-sm text-white/50 bg-white/[0.04] rounded-xl p-4">No crop fits all the entered resource constraints. Increase the budget or water availability and calculate again.</p>}
+                      {selectedResult.plans.length ? <div className="space-y-3">{selectedResult.plans.map(p => <div key={p.crop.name} className="flex items-center justify-between gap-4 bg-white/[0.04] rounded-xl px-4 py-3"><div><p className="font-medium">{p.crop.name}</p><p className="text-xs text-white/40 mt-1">{money(p.crop.cost)} cost / acre · {num(p.crop.water)} lakh L / acre</p></div><span className="text-[#D35A25] font-semibold whitespace-nowrap">{p.acres} {p.acres === 1 ? 'acre' : 'acres'}</span></div>)}</div> : <p className="text-sm text-white/70 bg-white/[0.04] rounded-xl p-4">No feasible crop allocation found. Increase the budget or water availability and calculate again.</p>}
                       <div className="mt-5 text-xs text-white/45 flex justify-between border-t border-white/10 pt-4"><span>Land allocated</span><b className="text-white">{num(totals(selectedResult.plans).land)} / {inputs.land} acres</b></div>
                     </div>
                     <div className="p-5 sm:p-8">
@@ -932,23 +1004,6 @@ if (exactResults.length > 1 && fastestExact && bestExact) {
         </div>
       </section>
 
-      {results && <section id="recommendation" className="px-5 py-20 sm:py-28 bg-[#080808]">
-        <div className="max-w-5xl mx-auto">
-          <div className="text-center mb-10"><p className="text-[#D35A25] uppercase tracking-[0.24em] text-xs font-semibold mb-4">03 / Final recommendation</p><h2 className="font-playfair italic text-4xl sm:text-6xl font-normal">The smartest way forward.</h2></div>
-          <div className="rounded-[2rem] border border-[#D35A25]/40 bg-gradient-to-br from-[#D35A25]/10 via-[#17120f] to-[#141414] p-6 sm:p-10">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-              <div className="max-w-2xl"><div className="inline-flex items-center gap-2 text-[#D35A25] text-xs uppercase tracking-[0.18em] font-semibold mb-4"><CheckCircle2 className="w-4 h-4" /> Recommended approach</div><h3 className="font-playfair italic text-3xl sm:text-5xl mb-4">{recommendation}</h3><p className="text-sm sm:text-base text-white/65 leading-relaxed">{recommendationReason}</p></div>
-              <div className="rounded-2xl bg-black/30 border border-white/10 p-5 min-w-[190px]"><p className="text-xs text-white/45 mb-2">Best exact profit</p><p className="text-2xl sm:text-3xl font-semibold">{money(bestExact?.profit ?? 0)}</p><p className="text-xs text-white/45 mt-2">Same optimal target across exact methods</p></div>
-            </div>
-            <div className="mt-8 pt-6 border-t border-white/10 grid sm:grid-cols-3 gap-5 text-sm">
-              <div><p className="text-white/40 text-xs mb-1">Why it fits</p><p className="text-white/80">Finds the optimal feasible combination under multiple resource constraints.</p></div>
-              <div><p className="text-white/40 text-xs mb-1">Compared with heuristic search</p><p className="text-white/80">Exact methods evaluate the global resource trade-offs instead of relying only on a local crop ranking.</p></div>
-              <div><p className="text-white/40 text-xs mb-1">Compared with exhaustive search</p><p className="text-white/80">Uses different search strategies to evaluate feasible whole-acre allocations.</p></div>
-            </div>
-          </div>
-          <p className="text-center text-[11px] text-white/30 mt-8 leading-relaxed">AGROVA — CROP SELECTION OPTIMIZER<br />Illustrative academic prototype. Actual crop suitability, costs, water needs and returns vary by location, soil, variety and market conditions.</p>
-        </div>
-      </section>}
     </main>
   );
 }
