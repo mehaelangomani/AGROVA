@@ -676,14 +676,61 @@ useEffect(() => {
     return newInputs;
   };
 
-  const calculate = (e: React.FormEvent) => {
-    e.preventDefault();
-    const syncedInputs = validateAndSyncInputs();
-    if (!syncedInputs) return;
-    const output = runAlgorithms(syncedInputs);
-    setResults(output); setSelected('backtracking');
-    window.setTimeout(() => document.getElementById('algorithm-results')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
-  };
+  
+const calculate = (e: React.FormEvent) => {
+  e.preventDefault();
+
+  const syncedInputs = validateAndSyncInputs();
+  if (!syncedInputs) return;
+
+  const output = runAlgorithms(syncedInputs);
+
+  // Get completed exact results
+  const exactResults = output.filter(
+    r => r.exact && r.status === 'completed'
+  );
+
+  // Find highest-profit result
+  const bestExact = exactResults.reduce<Result | null>(
+    (best, current) =>
+      !best || current.profit > best.profit ? current : best,
+    null
+  );
+
+  // Find fastest exact result
+  const fastestExact = exactResults.reduce<Result | null>(
+    (best, current) =>
+      !best || current.elapsed < best.elapsed ? current : best,
+    null
+  );
+
+  // Determine the recommended algorithm ID
+  let recommendedId: AlgorithmId | null = bestExact?.id ?? null;
+
+  if (exactResults.length > 1 && bestExact && fastestExact) {
+    const allAgree = exactResults.every(
+      r => Math.abs(r.profit - bestExact.profit) < 1e-9
+    );
+
+    if (allAgree) {
+      recommendedId = fastestExact.id;
+    }
+  }
+
+  setResults(output);
+
+  if (recommendedId) {
+    setSelected(recommendedId);
+  }
+
+  window.setTimeout(() =>
+    document.getElementById('algorithm-results')?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'start'
+    }), 80
+  );
+};
+
 const selectedResult = results?.find(r => r.id === selected);
 
 const exactResults = results?.filter(
